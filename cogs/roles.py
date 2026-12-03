@@ -81,18 +81,6 @@ class RolesCog(
             )
             return
 
-        if (
-            set(reaction_role_map.values())
-            & auto_ban_role_ids
-        ):
-
-            await interaction.response.send_message(
-                "Configuration conflict: an auto-ban role cannot "
-                "also be a self-assignable reaction role.",
-                ephemeral=True
-            )
-            return
-
         try:
 
             bot_member = await self.get_bot_member(
