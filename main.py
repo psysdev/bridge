@@ -1,6 +1,10 @@
 import discord
 
-from config import token , gc_id , wc_id , rc_id , hnfc_id
+from config import token , gc_id , wc_id , rc_id , hnfc_id, guild_id, pfc_id
+
+import database
+
+from discord.ext import commands
 
 welcome_channel = None
 general_channel = None
@@ -8,6 +12,9 @@ rules_channel = None
 hnf_channel = None
 
 channels_ready = False
+
+database_ready = False
+member_sync_done = False
 
 intents = discord.Intents.default()
 """
@@ -17,8 +24,30 @@ Using default intents as we don't need every possible event.
 
 We explicity enable the members intent.
 """
+intents.message_content = True
 intents.members = True
-client = discord.Client(intents=intents)
+intents.reactions = True
+# client = discord.Client(intents=intents)
+"""
+Switching client to Bot for commands.
+"""
+class BridgeBot(commands.Bot):
+    async def setup_hook(self):
+
+        await self.load_extension("cogs.projects")
+        await self.load_extension("cogs.roles")
+
+        target_guild = discord.Object(id=guild_id)
+
+        synced = await self.tree.sync(guild=target_guild)
+
+        print(f"Synced {len(synced)} application commands!")
+
+client = BridgeBot(
+    command_prefix="!",
+    intents=intents,
+    help_command=None
+)
 """
 discord.Client() creates our client.
 intents=intents configures which intents the client should receive.
@@ -29,6 +58,44 @@ client is essential as event decorators need an existing client to register
 handlers on.
 """
 
+async def sync_existing_members():
+    global member_sync_done
+
+    if member_sync_done:
+        return
+    
+    if not client.guilds:
+        print("No servers available for member synchronization.")
+        return
+    
+    for guild in client.guilds:
+        print(f"Synchronizing members: {guild.name}")
+
+        batch = []
+        total_synced = 0
+
+        async for member in guild.fetch_members(limit=None):
+
+            batch.append(member)
+
+            if len(batch) >= 500:
+
+                total_synced += await database.upsert_members(batch)
+
+                batch.clear()
+        
+        if batch:
+            total_synced += await database.upsert_members(batch)
+
+        stored_count = await database.count_members(guild.id)
+
+        print(f"Members processed: {total_synced}")
+        print(f"Total stored records: {stored_count}")
+    
+    member_sync_done = True
+
+    print("Initial member synchronization completed!")
+
 @client.event
 async def on_ready():
     global welcome_channel
@@ -36,6 +103,7 @@ async def on_ready():
     global rules_channel
     global hnf_channel
     global channels_ready 
+    global database_ready
 
     channels_ready = False
     """
@@ -59,6 +127,13 @@ async def on_ready():
     Channels are only accessible once they are cached after the bot starts.
     If channels are not cached ,get_channel can return a None value.
     """
+    try:
+        await database.initialize()
+        database_ready = True
+        print("Database connection established")
+    except Exception as error:
+        database_ready = False
+        print(f"Database initialization failed: {error}")
     try:
         new_welcome_channel = (client.get_channel(wc_id) or  await client.fetch_channel(wc_id))
         new_general_channel = (client.get_channel(gc_id) or await client.fetch_channel(gc_id))
@@ -95,6 +170,12 @@ async def on_ready():
         channels_ready = True
     except (discord.HTTPException, RuntimeError) as error:
         print(f"Channel initialization failed: {error}")
+    
+    if database_ready and not member_sync_done:
+        try:
+            await sync_existing_members()
+        except Exception as error:
+            print(f"Member synchronization failed: {error}")
 """
 @client.event
 
@@ -117,6 +198,14 @@ async def on_member_join(member):
     print(f"Display name: {member.display_name}")
     print(f"User id: {member.id}")
     print(f"Server: {member.guild.name}")
+    if database_ready:
+        try:
+            await database.upsert_member(member,None)
+            print(f"Member record saved: {member.name}")
+        except Exception as error:
+            print(f"Member database update failed: {error}")
+    else:
+        print("Database unavailabe. Member record not saved.")
     if channels_ready:
         try:
             await welcome_channel.send(
@@ -154,6 +243,27 @@ member.name
 
 the data member containing the name within the member objects
 """
+
+@client.event
+async def on_member_update(before,after):
+    if not database_ready:
+        return
+    try:
+        await database.upsert_member(after)
+        print(f"Member record updated: {after.name}")
+
+    except Exception as error:
+        print(f"Member update failed: {error}")
+
+@client.event
+async def on_member_remove(member):
+    if not database_ready:
+        return
+    try:
+        await database.record_member_leave(member)
+        print(f"Member departure recorded: {member.name}")
+    except Exception as error:
+        print(f"Member departure recording failed: {error}")
 
 client.run(token)
 
